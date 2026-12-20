@@ -1,0 +1,16 @@
+# Lokale Daten und Geheimnisse – nicht ins Repository
+.env
+.env.*
+!.env.example
+klima.db
+klima.db-*
+*.tmp
+.raumklima-install
+
+# Python
+__pycache__/
+*.pyc
+
+# Editor / System
+.DS_Store
+*.swp
