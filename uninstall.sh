@@ -15,8 +15,10 @@
 #   --remove-packages   i2c-tools, git, Pillow, pyserial entfernen
 #   --user BENUTZER     Benutzer, falls nicht aus der Unit oder sudo erkennbar
 #
-# Immer entfernt: Dienste klima/display/lcd, udev-Regel, i2c-dev-Moduldatei,
-# der von install.sh ergänzte I2C-Eintrag in config.txt und die Gruppen i2c/gpio.
+# Immer entfernt: eigene Dienste klima/display/lcd, udev-Regel, i2c-dev-Moduldatei
+# und der von install.sh ergänzte I2C-Eintrag in config.txt. Gab es vor der
+# Installation schon eigene Units, werden sie wiederhergestellt. Gruppen werden
+# nur entfernt, wenn install.sh den Benutzer erst hineingesetzt hat.
 
 set -euo pipefail
 
@@ -127,8 +129,16 @@ fi
 # ----------------------------------------------------------- Dienste stoppen
 msg "[1/5] Dienste stoppen und entfernen" "[1/5] Stop and remove services"
 ENTFERNT=0
+WIEDERHERGESTELLT=()
 for d in "${DIENSTE[@]}"; do
-    if [[ -f "${UNIT_VERZEICHNIS}/${d}.service" ]]; then
+    if [[ -f "${UNIT_VERZEICHNIS}/${d}.service.vor-raumklima" ]]; then
+        # vor der Installation vorhandene Unit wiederherstellen
+        systemctl disable --now "${d}" >/dev/null 2>&1 || true
+        mv -f "${UNIT_VERZEICHNIS}/${d}.service.vor-raumklima" "${UNIT_VERZEICHNIS}/${d}.service"
+        msg "    ${d}: alte Unit wiederhergestellt" "    ${d}: previous unit restored"
+        ENTFERNT=1
+        WIEDERHERGESTELLT+=("${d}")
+    elif [[ -f "${UNIT_VERZEICHNIS}/${d}.service" ]]; then
         systemctl disable --now "${d}" >/dev/null 2>&1 || true
         rm -f "${UNIT_VERZEICHNIS}/${d}.service"
         msg "    ${d}: gestoppt und Unit entfernt" "    ${d}: stopped and unit removed"
@@ -140,6 +150,11 @@ done
 if [[ ${ENTFERNT} -eq 1 ]]; then
     systemctl daemon-reload
     systemctl reset-failed >/dev/null 2>&1 || true
+    for d in "${WIEDERHERGESTELLT[@]}"; do
+        systemctl enable "${d}" >/dev/null 2>&1 || true
+        systemctl restart "${d}" >/dev/null 2>&1 || true
+        msg "    ${d}: wieder gestartet" "    ${d}: started again"
+    done
 fi
 
 # ---------------------------------------------------------------- Hilfsdateien
@@ -176,8 +191,13 @@ fi
 
 # ----------------------------------------------------------------- Gruppen
 msg "[3/5] Gruppen zurücksetzen" "[3/5] Reset groups"
+# Nur Gruppen entfernen, in die install.sh den Benutzer gesetzt hat
+GRUPPEN_ENTFERNEN="i2c gpio"
+if [[ -f "${APP_DIR}/.raumklima-install" ]] && grep -q '^GROUPS_NEW=' "${APP_DIR}/.raumklima-install"; then
+    GRUPPEN_ENTFERNEN="$(grep '^GROUPS_NEW=' "${APP_DIR}/.raumklima-install" | cut -d= -f2- | tr ',' ' ')"
+fi
 if [[ -n "${APP_USER}" ]] && id -u "${APP_USER}" >/dev/null 2>&1; then
-    for g in i2c gpio; do
+    for g in ${GRUPPEN_ENTFERNEN}; do
         if id -nG "${APP_USER}" | grep -qw "${g}"; then
             gpasswd -d "${APP_USER}" "${g}" >/dev/null 2>&1 || true
             msg "    ${APP_USER} aus Gruppe '${g}' entfernt" "    removed ${APP_USER} from group '${g}'"

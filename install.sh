@@ -180,7 +180,12 @@ if [[ ! -f "${ZIEL}/programm.py" ]]; then
     exit 1
 fi
 APP_DIR="${ZIEL}"
-touch "${APP_DIR}/.raumklima-install"
+# Merken, in welchen Gruppen der Benutzer vorher schon war (für uninstall)
+NEUE_GRUPPEN=""
+for g in i2c gpio; do
+    id -nG "${APP_USER}" | grep -qw "${g}" || NEUE_GRUPPEN="${NEUE_GRUPPEN:+${NEUE_GRUPPEN},}${g}"
+done
+printf 'INSTALL_DIR=%s\nGROUPS_NEW=%s\n' "${APP_DIR}" "${NEUE_GRUPPEN}" > "${APP_DIR}/.raumklima-install"
 chown -R "${APP_USER}:${APP_USER}" "${APP_DIR}"
 msg "    Dateien liegen in ${APP_DIR}" "    files are in ${APP_DIR}"
 
@@ -302,6 +307,12 @@ UNIT_VERZEICHNIS=/etc/systemd/system
 
 schreibe_dienst() {
     local name="$1" beschreibung="$2" skript="$3" extra_gruppen="$4"
+    # Eine schon vorhandene fremde Unit sichern, damit uninstall sie wiederherstellen kann
+    if [[ -f "${UNIT_VERZEICHNIS}/${name}.service" && ! -f "${UNIT_VERZEICHNIS}/${name}.service.vor-raumklima" ]]; then
+        cp -a "${UNIT_VERZEICHNIS}/${name}.service" "${UNIT_VERZEICHNIS}/${name}.service.vor-raumklima"
+        msg "    vorhandene Unit gesichert als ${name}.service.vor-raumklima" \
+            "    saved existing unit as ${name}.service.vor-raumklima"
+    fi
     cat > "${UNIT_VERZEICHNIS}/${name}.service" <<EOF
 [Unit]
 Description=${beschreibung}
