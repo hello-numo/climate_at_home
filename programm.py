@@ -124,6 +124,7 @@ BEREICHE = {
 # Erkennung und Bewertung arbeiten mit der absoluten Luftfeuchte (g/m³), weil
 # nur sie zeigt, wie viel Wasserdampf tatsächlich in der Raumluft steckt.
 LUEFT_START_ABFALL = 0.8  # g/m³: Abfall der abs. Feuchte, der eine Lüftung startet
+LUEFT_START_TEMP = 0.8  # °C: Abfall der Temperatur, der eine Lüftung startet (0 = aus)
 LUEFT_START_ZEIT = 600  # Sekunden: Fenster, in dem dieser Abfall erkannt wird
 LUEFT_STABIL_ABFALL = 0.15  # g/m³: Abfall über das Zeitfenster, der noch als "sinkend" gilt
 LUEFT_SCHLIESSEN_ZEIT = 900  # Sekunden: so lange bleibt der "Fenster zu"-Hinweis stehen
@@ -144,6 +145,7 @@ STANDARD_EINSTELLUNGEN = {
     "lueften_schwelle": 65.0,  # ab dieser Luftfeuchte: "Jetzt lüften"
     "lueften_ziel": 50.0,  # darunter: "Nicht lüften nötig"
     "lueft_min_abfall": 0.8,  # g/m³: Abfall der abs. Feuchte, ab dem gelüftet wird
+    "lueft_min_temp": 0.8,  # °C: Abfall der Temperatur, ab dem gelüftet wird (0 = aus)
     "lueft_stabil_min": 5.0,  # Minuten ohne nennenswerten Abfall: Fenster zu
     "lueft_min_dauer": 5.0,  # Minuten: kürzere Lüftungen gelten als "zu kurz"
     "lueft_max_dauer": 45.0,  # Minuten: längere Lüftungen gelten als "zu lang"
@@ -390,66 +392,88 @@ def dewpoint(temp, feuchte):
     return 243.12 * a / (17.62 - a)
 
 
+def _gleitender_median(werte):
+    """Median über je drei benachbarte Messpunkte – dämpft einzelne Ausreißer."""
+    n = len(werte)
+    ergebnis = []
+    for k in range(n):
+        fenster = werte[max(0, k - 1):min(n, k + 2)]
+        ergebnis.append(sorted(fenster)[len(fenster) // 2])
+    return ergebnis
+
+
 def lueft_analyse(zeilen, konst):
     """Erkennt Lüftungen in einer Zeitreihe (ts, temp, feuchte), aufsteigend sortiert.
 
-    Eine Lüftung beginnt, wenn die absolute Luftfeuchte innerhalb weniger Minuten
-    deutlich fällt (gleichzeitiger Abfall von Temperatur und Feuchte, vor allem
-    aber der absoluten Feuchte). Sie endet, wenn die Feuchte über das eingestellte
-    Zeitfenster nicht mehr nennenswert sinkt – dann kann das Fenster zu.
+    Eine Lüftung beginnt, wenn die absolute Luftfeuchte UND die Temperatur
+    innerhalb von 10 Minuten deutlich fallen. Einzelne Ausreißer werden vorher
+    mit einem gleitenden Median (3 Messpunkte) geglättet. Die Lüftung endet,
+    wenn die Feuchte über das eingestellte Zeitfenster nicht mehr nennenswert
+    sinkt – dann kann das Fenster zu.
     """
     min_abfall = max(0.2, float(konst.get("lueft_min_abfall", LUEFT_START_ABFALL)))
+    min_temp = max(0.0, float(konst.get("lueft_min_temp", LUEFT_START_TEMP)))
     stabil_zeit = max(60, int(float(konst.get("lueft_stabil_min", 5.0)) * 60))
     min_dauer = max(60, int(float(konst.get("lueft_min_dauer", 5.0)) * 60))
     max_dauer = max(min_dauer + 60, int(float(konst.get("lueft_max_dauer", 45.0)) * 60))
     wirksam = min_abfall * LUEFT_WIRKSAM_FAKTOR
-    punkte = [
+    roh = [
         (ts, temp, feuchte, absolute_feuchte(temp, feuchte)) for ts, temp, feuchte in zeilen
     ]
-    n = len(punkte)
+    n = len(roh)
+    if n < 5:
+        return []
+    ts = [p[0] for p in roh]
+    temps = _gleitender_median([p[1] for p in roh])
+    absw = _gleitender_median([p[3] for p in roh])
     ereignisse = []
     i = 0
     j = 0  # ältester Punkt im Start-Fenster von i
+    skip_ts = -1  # bis zu dieser Zeit nach einer Lüftung nicht neu erkennen
     while i < n:
-        while punkte[j][0] < punkte[i][0] - LUEFT_START_ZEIT:
-            j += 1
-        if i - j < 2:  # zu wenig Punkte im Fenster für einen Vergleich
+        if ts[i] <= skip_ts:
             i += 1
             continue
-        k_hoch = max(range(j, i + 1), key=lambda k: punkte[k][3])
-        if k_hoch < i and punkte[i][3] <= punkte[k_hoch][3] - min_abfall:
+        while j < i and ts[j] < ts[i] - LUEFT_START_ZEIT:
+            j += 1
+        if i - j < 3:  # zu wenig Punkte im Fenster für einen Vergleich
+            i += 1
+            continue
+        k_hoch = max(range(j, i), key=lambda k: absw[k])
+        if (absw[i] <= absw[k_hoch] - min_abfall
+                and temps[k_hoch] - temps[i] >= min_temp):
             # Start ist das Ende des Plateaus vor dem Abfall, nicht der früheste
             # Höchstwert im Fenster (sonst misst die Dauer auch die Ruhephase mit).
-            plateau = punkte[k_hoch][3] - max(0.05, min_abfall * 0.15)
+            plateau = absw[k_hoch] - max(0.05, min_abfall * 0.15)
             start_k = k_hoch
             for m in range(i, k_hoch, -1):
-                if punkte[m][3] >= plateau:
+                if absw[m] >= plateau:
                     start_k = m
                     break
-            af_min, k_min = punkte[start_k][3], start_k
+            k_min = start_k  # tiefster Punkt der Lüftung
             s = start_k  # ältester Punkt im Stabilisierungs-Fenster
             # Ab dem Auslöser weiterlaufen: kurz nach dem Höchstwert kann die
             # Feuchte noch unverändert sein, obwohl der Abfall schon im Gange ist.
             k = i
             while k < n:
-                while s < k and punkte[s][0] < punkte[k][0] - stabil_zeit:
+                while s < k and ts[s] < ts[k] - stabil_zeit:
                     s += 1
-                if punkte[k][3] < af_min:
-                    af_min, k_min = punkte[k][3], k
+                if absw[k] < absw[k_min]:
+                    k_min = k
                     k += 1
                     continue
                 # Fällt die Feuchte über das Zeitfenster noch nennenswert
                 # (Vergleich mit dem höchsten Wert im Fenster)?
-                fenster_max = max(punkte[m][3] for m in range(s, k + 1))
-                if fenster_max - punkte[k][3] > LUEFT_STABIL_ABFALL:
+                fenster_max = max(absw[m] for m in range(s, k + 1))
+                if fenster_max - absw[k] > LUEFT_STABIL_ABFALL:
                     k += 1
                     continue
                 break  # stabilisiert – Fenster kann zu
             aktiv = k >= n
-            k_end = n - 1 if aktiv else k_min
-            ts_start, temp_start, _, af_start = punkte[start_k]
-            ts_end, temp_end, _, _ = punkte[k_end]
-            _, _, _, af_end = punkte[k_min]
+            k_end = n - 1 if aktiv else k
+            ts_start, temp_start, _, af_start = roh[start_k]
+            ts_end, temp_end, _, _ = roh[k_end]
+            _, _, _, af_end = roh[k_min]
             dauer = max(1, ts_end - ts_start)
             abfall = af_start - af_end
             if dauer < min_dauer:
@@ -466,11 +490,11 @@ def lueft_analyse(zeilen, konst):
             if not aktiv:
                 ziel = ts_end + LUEFT_ERHOLUNG_ZEIT
                 r = k_end
-                while r + 1 < n and punkte[r + 1][0] <= ziel:
+                while r + 1 < n and roh[r + 1][0] <= ziel:
                     r += 1
                 if r > k_end:
-                    erholung_dauer = punkte[r][0] - ts_end
-                    temp_erholung = punkte[r][1] - temp_end
+                    erholung_dauer = roh[r][0] - ts_end
+                    temp_erholung = roh[r][1] - temp_end
             ereignisse.append(
                 {
                     "start": ts_start,
@@ -488,13 +512,12 @@ def lueft_analyse(zeilen, konst):
                     "bewertung": bewertung,
                 }
             )
-            i = max(i + 1, k_end + 1)  # immer mindestens ein Schritt vorwärts
-            j = min(j, i)
-            # Nach einer Lüftung muss die Feuchte erst wieder gestiegen sein,
-            # sonst wird derselbe Abfall aus dem Start-Fenster erneut erkannt.
-            zurueck = af_end + min_abfall
-            while i < n and punkte[i][3] < zurueck:
-                i += 1
+            # Nach der Lüftung erst wieder neu suchen, wenn der alte Höchstwert
+            # aus dem 10-Minuten-Fenster gefallen ist – sonst wird derselbe
+            # Abfall gleich mehrfach erkannt.
+            skip_ts = max(ts_end, ts_start + LUEFT_START_ZEIT)
+            i = n if aktiv else max(i + 1, k_end + 1, k + 1)
+            j = max(j, i)
             continue
         i += 1
     return ereignisse
@@ -2048,6 +2071,20 @@ class Handler(BaseHTTPRequestHandler):
                 })
             except Exception as e:
                 return self._json({"fehler": "Speichern fehlgeschlagen: " + str(e)}, 500)
+        if pfad == "/api/lueften/scannen":
+            try:
+                zeilen = DB.zeilen(0, int(jetzt_ts()) + 60)
+                ereignisse = lueft_analyse(zeilen, DB.einstellungen())
+                fertig = [e for e in ereignisse if not e["aktiv"]]
+                return self._json({
+                    "ok": True,
+                    "geprueft": len(zeilen),
+                    "anzahl": len(fertig),
+                    "effektiv": sum(1 for e in fertig if e["bewertung"] == "effektiv"),
+                    "letzte_ts": fertig[-1]["start"] if fertig else None,
+                })
+            except Exception as e:
+                return self._json({"fehler": "Scan fehlgeschlagen: " + str(e)}, 500)
         if pfad == "/api/zeit/sync":
             try:
                 return self._json(zeit_abgleichen())
@@ -2066,7 +2103,8 @@ class Handler(BaseHTTPRequestHandler):
             lueften = "lueften_schwelle" in daten or "lueften_ziel" in daten
             lueftass = any(
                 k in daten
-                for k in ("lueft_min_abfall", "lueft_stabil_min", "lueft_min_dauer", "lueft_max_dauer")
+                for k in ("lueft_min_abfall", "lueft_min_temp", "lueft_stabil_min",
+                          "lueft_min_dauer", "lueft_max_dauer")
             )
             ort = any(k in daten for k in ("ort_lat", "ort_lon", "ort_name"))
             zeit = "zeitzone" in daten
@@ -2083,11 +2121,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"fehler": "Der Lüften-Zielwert muss unter der Schwelle liegen (z. B. 65 % und 50 %)"}, 400)
             if lueftass:
                 l_ab = float(daten.get("lueft_min_abfall", aktuell["lueft_min_abfall"]))
+                l_temp = float(daten.get("lueft_min_temp", aktuell.get("lueft_min_temp", LUEFT_START_TEMP)))
                 l_st = float(daten.get("lueft_stabil_min", aktuell["lueft_stabil_min"]))
                 l_min = float(daten.get("lueft_min_dauer", aktuell["lueft_min_dauer"]))
                 l_max = float(daten.get("lueft_max_dauer", aktuell["lueft_max_dauer"]))
                 if not 0.2 <= l_ab <= 10:
                     return self._json({"fehler": "Der Feuchtenabfall für die Lüftungs-Erkennung muss zwischen 0,2 und 10 g/m³ liegen"}, 400)
+                if not 0 <= l_temp <= 15:
+                    return self._json({"fehler": "Der Temperaturabfall für die Lüftungs-Erkennung muss zwischen 0 und 15 °C liegen"}, 400)
                 if not 1 <= l_st <= 60:
                     return self._json({"fehler": "Das Zeitfenster des Lüftungsassistenten muss zwischen 1 und 60 Minuten liegen"}, 400)
                 if not 1 <= l_min <= 240:
@@ -2242,6 +2283,7 @@ class Handler(BaseHTTPRequestHandler):
                 DB.setze_einstellung("lueften_ziel", ziel)
             if lueftass:
                 DB.setze_einstellung("lueft_min_abfall", l_ab)
+                DB.setze_einstellung("lueft_min_temp", l_temp)
                 DB.setze_einstellung("lueft_stabil_min", l_st)
                 DB.setze_einstellung("lueft_min_dauer", l_min)
                 DB.setze_einstellung("lueft_max_dauer", l_max)
@@ -3497,6 +3539,10 @@ tr:last-child td{border-bottom:0}
       <input id="lueftAbfall" type="number" min="0.2" max="10" step="0.1"><span class="grau">g/m³</span>
     </div>
     <div class="reihe">
+      <span class="grau">und einem Abfall der Temperatur von mindestens</span>
+      <input id="lueftTemp" type="number" min="0" max="15" step="0.1"><span class="grau">°C (0 = Temperatur nicht prüfen)</span>
+    </div>
+    <div class="reihe">
       <span class="grau">Fenster kann zu, wenn die Feuchte</span>
       <input id="lueftStabil" type="number" min="1" max="60" step="1"><span class="grau">Minuten nicht mehr nennenswert sinkt</span>
     </div>
@@ -3505,7 +3551,12 @@ tr:last-child td{border-bottom:0}
       <input id="lueftMinDauer" type="number" min="1" max="240" step="1"><span class="grau">Minuten, zu lang über</span>
       <input id="lueftMaxDauer" type="number" min="5" max="480" step="1"><span class="grau">Minuten</span>
     </div>
-    <div class="grau" style="margin-top:6px">Der Assistent erkennt Lüftungen automatisch am deutlichen Abfall der absoluten Feuchte (g/m³) und zeigt auf der Startseite an, wann das Fenster geschlossen werden kann.</div>
+    <div class="grau" style="margin-top:6px">Der Assistent erkennt Lüftungen automatisch am deutlichen Abfall der absoluten Feuchte (g/m³) und der Temperatur (°C) und zeigt auf der Startseite an, wann das Fenster geschlossen werden kann.</div>
+    <div class="reihe" style="margin-top:10px">
+      <button class="sekundaer" id="lueftScan">Alle Messwerte nachträglich scannen</button>
+      <span class="grau" id="lueftScanStatus"></span>
+    </div>
+    <div class="grau" style="margin-top:6px">Rechnet alle gespeicherten Messwerte mit den aktuellen Schwellen neu durch und zeigt, wie viele Lüftungen gefunden werden. Die Liste unter „Lüften“ wird dabei ebenfalls neu berechnet.</div>
 
     <div style="margin-top:24px"><button class="primaer" id="speichern">Speichern</button></div>
     <div class="grau" id="meldung" style="margin-top:10px"></div>
@@ -4840,9 +4891,10 @@ function lueftDetails(e) {
       `<small>${fmt(e.temp_delta, 1)} °C Veränderung</small></div>` +
     `<div class="n">Erholung danach</div><div class="v t">${erhol}</div>`;
   setze($("#lueftDetailGrund"),
-    "Erkannt am deutlichen Abfall der absoluten Luftfeuchte innerhalb von 10 Minuten " +
-    "(mindestens 0,8 g/m³). Beendet, wenn die Feuchte 5 Minuten nicht mehr nennenswert " +
-    "sinkt. Die Schwellen sind unter „Einstellungen → Lüftungsassistent“ einstellbar.");
+    "Erkannt am deutlichen Abfall der absoluten Luftfeuchte und der Temperatur innerhalb von " +
+    "10 Minuten (Standard: mindestens 0,8 g/m³ und 0,8 °C). Beendet, wenn die Feuchte " +
+    "5 Minuten nicht mehr nennenswert sinkt. Die Schwellen sind unter " +
+    "„Einstellungen → Lüftungsassistent“ einstellbar.");
   $("#lueftModal").hidden = false;
 }
 $("#lueftDetailSchliessen").onclick = () => { $("#lueftModal").hidden = true; };
@@ -4942,6 +4994,15 @@ $("#zeitSync").onclick = async () => {
       : `Kein Zeitserver erreichbar${z.fehler ? ": " + z.fehler : ""}`);
   } catch (e) { setze($("#zeitStatus"), "Fehler: " + e.message); }
 };
+$("#lueftScan").onclick = async () => {
+  setze($("#lueftScanStatus"), "Scanne alle Messwerte …");
+  try {
+    const r = await api("/api/lueften/scannen", {method: "POST"});
+    setze($("#lueftScanStatus"), `${r.anzahl} Lüftungen in ${r.geprueft} Messwerten gefunden` +
+      (r.effektiv != null ? ` (${r.effektiv} effektiv)` : "") +
+      (r.letzte_ts ? ` · letzte: ${zk(r.letzte_ts, true)}` : ""));
+  } catch (e) { setze($("#lueftScanStatus"), "Fehler: " + e.message); }
+};
 async function ladeEinstellungen() {
   try {
     einst = await api("/api/einstellungen");
@@ -4956,6 +5017,7 @@ async function ladeEinstellungen() {
     $("#luefSchwelle").value = einst.lueften_schwelle ?? 65;
     $("#luefZiel").value = einst.lueften_ziel ?? 50;
     $("#lueftAbfall").value = einst.lueft_min_abfall ?? 0.8;
+    $("#lueftTemp").value = einst.lueft_min_temp ?? 0.8;
     $("#lueftStabil").value = einst.lueft_stabil_min ?? 5;
     $("#lueftMinDauer").value = einst.lueft_min_dauer ?? 5;
     $("#lueftMaxDauer").value = einst.lueft_max_dauer ?? 45;
@@ -5664,6 +5726,7 @@ $("#speichern").onclick = async () => {
     const schwelle = komma("#luefSchwelle", 65);
     const ziel = komma("#luefZiel", 50);
     const lAbfall = komma("#lueftAbfall", 0.8);
+    const lTemp = komma("#lueftTemp", 0.8);
     const lStabil = komma("#lueftStabil", 5);
     const lMin = komma("#lueftMinDauer", 5);
     const lMax = komma("#lueftMaxDauer", 45);
@@ -5672,7 +5735,8 @@ $("#speichern").onclick = async () => {
       body: JSON.stringify({intervall, temp_offset: offset, tag_start: +$("#tagStart").value,
         nacht_start: +$("#nachtStart").value, zeitzone: $("#zeitzone").value,
         lueften_schwelle: schwelle, lueften_ziel: ziel,
-        lueft_min_abfall: lAbfall, lueft_stabil_min: lStabil, lueft_min_dauer: lMin, lueft_max_dauer: lMax})
+        lueft_min_abfall: lAbfall, lueft_min_temp: lTemp, lueft_stabil_min: lStabil,
+        lueft_min_dauer: lMin, lueft_max_dauer: lMax})
     });
     setze($("#meldung"), "Gespeichert.");
     const sb = $("#speichern");

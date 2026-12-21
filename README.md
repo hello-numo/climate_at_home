@@ -10,7 +10,7 @@ Diese App misst Temperatur und Luftfeuchte in einem Raum, speichert die Werte un
   - Start: aktuelle Werte, Trends, Lüftungshinweis
   - Verlauf: Diagramme und Tabelle für 1 Stunde bis „alles“, Export als CSV und Sicherung der DB
   - Statistik: Mittel, Median, Min/Max, Spannweite, Histogramm, Tageswerte
-  - Lüften: erkennt Lüftungen an der fallenden absoluten Feuchte, bewertet Dauer und Wirkung und zeigt den aktuellen Zustand („Fenster kann zu“)
+  - Lüften: erkennt Lüftungen am schnellen Abfall der absoluten Feuchte und der Temperatur (einzelne Ausreißer werden geglättet), bewertet Dauer und Wirkung und zeigt den aktuellen Zustand („Fenster kann zu“)
   - Wetter/Vergleich: Außenwerte von Open-Meteo (mit gesetztem Ort) und Vergleich mit innen
   - Benachrichtigungen: eigene Regeln senden Nachrichten über ntfy.sh (z. B. „Jetzt lüften“)
   - LCD: Konfiguration eines 16×2-LCD an einem Arduino per USB (siehe `arduino/` und `webconfig.md`)

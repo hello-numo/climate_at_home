@@ -175,6 +175,8 @@ Unter **Einstellungen**:
 - Messintervall (Standard 60 s)
 - Temperatur-Offset, falls der Sensor leicht abweicht
 - Schwellen für den Lüftungshinweis (Standard: ab 65 % lüften, unter 50 % nicht nötig)
+- Lüftungsassistent: Feuchteabfall (Standard 0,8 g/m³) und Temperaturabfall (Standard 0,8 °C; 0 = Temperatur nicht prüfen), ab denen eine Lüftung erkannt wird
+- Knopf „Alle Messwerte nachträglich scannen“: rechnet die gesamte Historie mit den aktuellen Schwellen neu durch und zeigt die Anzahl der gefundenen Lüftungen
 - Zeitzone (z. B. `Europe/Berlin`) für Uhrzeit und Datum
 
 Unter **Einstellungen → Uhrzeit & Zeitzone** steht der Status des Uhrzeit-Abgleichs und der Knopf „Jetzt mit Zeitserver abgleichen“. Beim Start und alle 6 Stunden fragt die App einen Zeitserver per NTP (`pool.ntp.org`, `time.cloudflare.com`); wenn NTP nicht geht, liest sie den `Date`-Kopf von `https://www.cloudflare.com`. Die Systemuhr wird nicht verändert – die App rechnet die Abweichung selbst auf Zeitstempel und Anzeigen. Die Zeitzone gilt für Web-Oberfläche, LCD und CSV-Export.
@@ -234,6 +236,7 @@ Die Beschreibung steht in `webconfig.md`. Kurzfassung:
 | `/api/verlauf?bereich=24h` | Zeitreihe |
 | `/api/einstellungen` | Einstellungen (GET/POST) |
 | `/api/zeit` | Uhrzeit-Status (GET) und Abgleich starten (POST `/api/zeit/sync`) |
+| `/api/lueften/scannen` | alle Messwerte nach Lüftungen scannen (POST) |
 | `/api/export.csv` | Messwerte als CSV |
 | `/api/export.db` | Sicherung der Datenbank |
 | `/api/lcd` | gerenderte LCD-Seiten |
