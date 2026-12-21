@@ -5,9 +5,11 @@ Diese Anleitung beschreibt, wie man die App auf einem Raspberry Pi aufsetzt. `pr
 ## 0. Schnellweg: Installationsskript
 
 ```bash
-chmod +x install.sh
+chmod +x install.sh uninstall.sh update.sh
 sudo ./install.sh
 ```
+
+Die Skripte brauchen Ausführungsrechte. Nach dem Klonen sind sie schon gesetzt. Nach dem Kopieren oder Herunterladen fehlen sie manchmal. Dann meldet der Aufruf `Permission denied`. In diesem Fall `chmod +x …` ausführen oder das Skript mit `bash` starten, z. B. `sudo bash install.sh`.
 
 Das Skript fragt zuerst nach der Sprache (Deutsch/English) und danach nach dem Zielverzeichnis (Standard: Dokumente-Ordner des Benutzers, z. B. `~/Dokumente/climate_home`). Mit `--lang de|en` wählt man die Sprache direkt. Dann klont es `https://github.com/hello-numo/climate_at_home`. Enthält das Repository noch keine App-Dateien, kopiert es sie aus dem Ordner des Skripts. Danach prüft und installiert es die Pakete, nimmt den Benutzer in die Gruppen `i2c`, `gpio` und `dialout` auf, schaltet I2C ein, legt `.env` an, richtet die systemd-Dienste `klima`, `display` und (falls vorhanden) `lcd` ein, startet sie und prüft den Sensor. Am Ende zeigt es die Web-Adresse.
 
@@ -28,7 +30,7 @@ Auch `uninstall.sh` fragt zuerst nach der Sprache (`--lang de|en` wählt sie dir
 
 Ohne Terminal gibt es Optionen: `--keep-files` (Ordner behalten), `--delete-folder` (Ordner löschen, Messwerte sichern), `--purge` (Ordner und Messwerte löschen), `--remove-packages`.
 
-Immer entfernt werden die Dienste, die udev-Regel, `/etc/modules-load.d/raumklima-i2c.conf`, der von `install.sh` ergänzte I2C-Eintrag in `config.txt` und die Gruppen `i2c` und `gpio`. Den Installationsordner löscht es nur, wenn er von `install.sh` angelegt wurde (Marker-Datei `.raumklima-install`). Der Quellordner bleibt so immer erhalten.
+Immer entfernt werden die eigenen Dienste, die udev-Regel, `/etc/modules-load.d/raumklima-i2c.conf` und der von `install.sh` ergänzte I2C-Eintrag in `config.txt`. Gab es vor der Installation schon eigene Dienste, sichert `install.sh` sie und `uninstall.sh` stellt sie wieder her. Gruppen (`i2c`, `gpio`) entfernt es nur, wenn `install.sh` den Benutzer erst hineingesetzt hat. Den Installationsordner löscht es nur, wenn er von `install.sh` angelegt wurde (Marker-Datei `.raumklima-install`). Der Quellordner bleibt so immer erhalten.
 
 ## Updates
 

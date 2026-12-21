@@ -60,7 +60,10 @@ OLED 128×64 ◄── display.py (fragt die lokale API)
 Schnellweg auf dem Raspberry Pi:
 
 ```bash
+chmod +x install.sh uninstall.sh update.sh
 sudo ./install.sh
 ```
 
-Das Skript fragt nach dem Zielverzeichnis, klont das Repository, prüft und installiert die Pakete, schaltet I2C ein, setzt die Rechte, legt `.env` und die systemd-Dienste an, startet alles und zeigt die Web-Adresse. Es läuft auf Raspberry Pi OS und Fedora. `sudo ./uninstall.sh` macht alles rückgängig. Beide Skripte fragen nach der Sprache (Deutsch/English). `./update.sh` prüft auf neue Versionen im Repository und installiert sie nach Rückfrage. Eine ausführliche Anleitung, die Erklärung der Rechte für den I2C-Sensor und die `.env`/API-Schlüssel stehen in `start.md`.
+Die Skripte brauchen Ausführungsrechte. Nach dem Klonen sind sie schon gesetzt. Nach dem Kopieren oder Herunterladen fehlen sie manchmal. Dann meldet der Aufruf `Permission denied`. In diesem Fall `chmod +x …` ausführen oder das Skript mit `bash` starten, z. B. `sudo bash install.sh`.
+
+Das Skript fragt nach dem Zielverzeichnis, klont das Repository, prüft und installiert die Pakete, schaltet I2C ein, setzt die Rechte, legt `.env` und die systemd-Dienste an, startet alles und zeigt die Web-Adresse. Es läuft auf Raspberry Pi OS und Fedora. `sudo ./uninstall.sh` macht alles rückgängig. Gab es vor der Installation schon eigene Dienste, stellt `uninstall.sh` sie wieder her. Beide Skripte fragen nach der Sprache (Deutsch/English). `./update.sh` prüft auf neue Versionen im Repository und installiert sie nach Rückfrage. Eine ausführliche Anleitung, die Erklärung der Rechte für den I2C-Sensor und die `.env`/API-Schlüssel stehen in `start.md`.
