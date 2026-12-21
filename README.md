@@ -14,9 +14,10 @@ Diese App misst Temperatur und Luftfeuchte in einem Raum, speichert die Werte un
   - Wetter/Vergleich: Außenwerte von Open-Meteo (mit gesetztem Ort) und Vergleich mit innen
   - Benachrichtigungen: eigene Regeln senden Nachrichten über ntfy.sh (z. B. „Jetzt lüften“)
   - LCD: Konfiguration eines 16×2-LCD an einem Arduino per USB (siehe `arduino/` und `webconfig.md`)
-  - Einstellungen: Messintervall, Temperatur-Offset, Schwellen fürs Lüften, Display-Seiten
+  - Einstellungen: Messintervall, Temperatur-Offset, Schwellen fürs Lüften, Display-Seiten, Zeitzone und Uhrzeit-Abgleich
   - Hilfe: interne Erklärungen; der Hilfe-Button oben öffnet zusätzlich eine externe Doku-Seite (`DOKU_URL`)
 - **Weitere Kennzahlen:** absolute Luftfeuchte (g/m³) und Taupunkt werden aus Temperatur und Feuchte berechnet.
+- **Uhrzeit:** Beim Start und alle 6 Stunden holt die App die Uhrzeit von einem Zeitserver (NTP: `pool.ntp.org`, `time.cloudflare.com`; als Rückfall der `Date`-Kopf von `https://www.cloudflare.com`). Die Systemuhr bleibt unverändert; die App merkt sich die Abweichung und rechnet sie auf Messwerte und Anzeigen. Die Zeitzone wählt man in den Einstellungen (z. B. `Europe/Berlin`). Sie gilt für Web-Oberfläche, LCD und CSV-Export.
 - **OLED-Display (optional):** `display.py` zeigt vier Seiten auf einem SSD1306 128×64 per I2C an (Werte, Lüftungsempfehlung, Systemlast, Trends). Es holt die Daten von der lokalen Web-API.
 
 ## Dateien

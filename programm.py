@@ -12,6 +12,7 @@ Messwerte werden in klima.db (SQLite) neben dieser Datei gespeichert.
 """
 
 import csv
+import email.utils
 import fcntl
 import io
 import json
@@ -21,6 +22,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import struct
 import tempfile
 import threading
 import time
@@ -28,6 +30,11 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # Python < 3.9
+    ZoneInfo = None
 
 # ----------------------------------------------------------------- Konfiguration
 # Werte aus der Datei .env neben programm.py (wird beim ersten Start angelegt).
@@ -163,7 +170,181 @@ STANDARD_EINSTELLUNGEN = {
     "lcd_sync_iv": 300.0,  # 5 Minuten
     # Uhrzeit-Sync ans Arduino: alle ... Sekunden (0 = Uhr nur einmal setzen)
     "lcd_zeit_sync": 7200.0,  # 2 Stunden
+    # Zeitzone für Uhrzeit und Datum (IANA-Name, z. B. "Europe/Berlin")
+    "zeitzone": "Europe/Berlin",
 }
+
+# Zeitserver für den Uhrzeit-Abgleich (NTP, UDP Port 123; HTTP als Rückfall)
+ZEIT_SERVER = ["pool.ntp.org", "time.cloudflare.com"]
+ZEIT_HTTP_SERVER = "https://www.cloudflare.com"
+ZEIT_SYNC_INTERVALL = 6 * 3600  # Sekunden: alle 6 Stunden neu abgleichen
+# Auswahl für die Einstellungen (die Anzeige unterstützt alle IANA-Zeitzonen)
+ZEITZONEN = [
+    "Europe/Berlin", "Europe/Vienna", "Europe/Zurich", "Europe/London", "Europe/Dublin",
+    "Europe/Paris", "Europe/Amsterdam", "Europe/Brussels", "Europe/Copenhagen",
+    "Europe/Oslo", "Europe/Stockholm", "Europe/Helsinki", "Europe/Madrid",
+    "Europe/Rome", "Europe/Lisbon", "Europe/Prague", "Europe/Warsaw",
+    "Europe/Budapest", "Europe/Athens", "Europe/Bucharest", "Europe/Kyiv",
+    "Europe/Istanbul", "Europe/Moscow", "UTC",
+    "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles",
+    "America/Toronto", "America/Mexico_City", "America/Sao_Paulo",
+    "Asia/Dubai", "Asia/Kolkata", "Asia/Bangkok", "Asia/Singapore",
+    "Asia/Hong_Kong", "Asia/Shanghai", "Asia/Tokyo", "Asia/Seoul",
+    "Australia/Perth", "Australia/Sydney", "Pacific/Auckland",
+    "Africa/Cairo", "Africa/Johannesburg", "Africa/Lagos",
+]
+
+ZEIT_LOCK = threading.Lock()
+ZEIT_OFFSET = 0.0  # Sekunden: Zeitserver minus Systemuhr
+ZEIT_STATUS = {
+    "synchronisiert": False,
+    "offset": 0.0,
+    "quelle": "",
+    "server_zeit": None,
+    "letzte": None,
+    "fehler": None,
+}
+
+
+def jetzt_ts():
+    """Aktuelle Unix-Zeit inklusive Abgleich mit dem Zeitserver."""
+    return time.time() + ZEIT_OFFSET
+
+
+def zeitzone_name():
+    try:
+        if DB is not None:
+            name = str(DB.einstellungen().get("zeitzone") or "").strip()
+            if name:
+                return name
+    except Exception:
+        pass
+    return STANDARD_EINSTELLUNGEN["zeitzone"]
+
+
+def zeitzone_obj(name=None):
+    if ZoneInfo is None:
+        return None
+    name = name or zeitzone_name()
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        try:
+            return ZoneInfo(STANDARD_EINSTELLUNGEN["zeitzone"])
+        except Exception:
+            return None
+
+
+def zeitzone_gueltig(name):
+    if not isinstance(name, str) or not name.strip() or len(name) > 64:
+        return False
+    if ZoneInfo is not None:
+        try:
+            ZoneInfo(name)
+            return True
+        except Exception:
+            return False
+    return name in ZEITZONEN
+
+
+def jetzt_datetime():
+    """Aktuelle Ortszeit in der gewählten Zeitzone (mit Zeitserver-Abgleich)."""
+    z = zeitzone_obj()
+    if z is not None:
+        return datetime.fromtimestamp(jetzt_ts(), z)
+    return datetime.fromtimestamp(jetzt_ts())
+
+
+def zeit_formatieren(ts, muster="%Y-%m-%d %H:%M:%S"):
+    """Unix-Zeit in der gewählten Zeitzone als Text formatieren."""
+    z = zeitzone_obj()
+    if z is not None:
+        return datetime.fromtimestamp(ts, z).strftime(muster)
+    return datetime.fromtimestamp(ts).strftime(muster)
+
+
+def _ntp_zeit(server, timeout=1.5):
+    """Fragt einen NTP-Zeitserver per UDP (Port 123) und liefert Unix-Sekunden."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(timeout)
+        s.sendto(b"\x1b" + 47 * b"\0", (server, 123))
+        daten, _ = s.recvfrom(48)
+    if len(daten) < 48:
+        raise OSError("NTP-Antwort zu kurz")
+    sek, bruch = struct.unpack("!II", daten[40:48])
+    if sek < 2208988800:  # vor 1970
+        raise OSError("Ungültige NTP-Zeit")
+    return (sek - 2208988800) + bruch / 2 ** 32
+
+
+def _http_zeit(url=ZEIT_HTTP_SERVER, timeout=2.0):
+    """Rückfall: Uhrzeit aus dem Date-Kopf einer HTTPS-Antwort (ganze Sekunden)."""
+    req = Request(url, headers={"User-Agent": "Raumklima/1.0"}, method="HEAD")
+    with urlopen(req, timeout=timeout) as r:
+        kopf = r.headers.get("Date")
+    if not kopf:
+        raise OSError("Kein Date-Kopf")
+    return email.utils.parsedate_to_datetime(kopf).timestamp()
+
+
+def zeit_status():
+    with ZEIT_LOCK:
+        st = dict(ZEIT_STATUS)
+    jetzt = jetzt_datetime()
+    st["jetzt"] = int(jetzt_ts())
+    st["lokal"] = jetzt.strftime("%Y-%m-%d %H:%M:%S")
+    st["zeitzone"] = zeitzone_name()
+    st["zone"] = jetzt.strftime("%z")
+    return st
+
+
+def zeit_abgleichen():
+    """Holt die Uhrzeit von einem Zeitserver und merkt sich den Unterschied zur Systemuhr.
+
+    Die Systemuhr selbst wird nicht verändert (das braucht root). Stattdessen
+    rechnet die App den Unterschied auf alle Zeitstempel und Anzeigen drauf.
+    Gibt den Status zurück.
+    """
+    global ZEIT_OFFSET
+    server_ts, quelle, fehler = None, "", None
+    for srv in ZEIT_SERVER:
+        try:
+            server_ts, quelle = _ntp_zeit(srv), srv
+            break
+        except Exception as e:
+            fehler = str(e)
+    if server_ts is None:
+        try:
+            server_ts, quelle = _http_zeit(), ZEIT_HTTP_SERVER
+        except Exception as e:
+            fehler = (fehler + " / " if fehler else "") + str(e)
+    if server_ts is None:
+        with ZEIT_LOCK:
+            ZEIT_STATUS["fehler"] = fehler or "Kein Zeitserver erreichbar"
+        return zeit_status()
+    offset = server_ts - time.time()
+    with ZEIT_LOCK:
+        ZEIT_OFFSET = offset
+        ZEIT_STATUS.update({
+            "synchronisiert": True,
+            "offset": round(offset, 3),
+            "quelle": quelle,
+            "server_zeit": int(server_ts),
+            "letzte": int(server_ts),
+            "fehler": None,
+        })
+    return zeit_status()
+
+
+def zeit_thread():
+    """Gleicht die Uhr regelmäßig mit dem Zeitserver ab."""
+    while True:
+        time.sleep(ZEIT_SYNC_INTERVALL)
+        try:
+            zeit_abgleichen()
+        except Exception:
+            pass
+
 
 # Bekannte Seiten des OLED-Displays (siehe display.py)
 DISPLAY_SEITEN_IDS = ("werte", "empfehlung", "system", "trends")
@@ -695,7 +876,7 @@ class Datenbank:
                     continue
                 if k in ("ort_name", "ntfy_regeln", "ntfy_zustand", "display_seiten",
                          "lcd_seiten", "lcd_wechsel", "lcd_schlaf_an", "lcd_schlaf_aus",
-                         "lcd_schlaflicht"):
+                         "lcd_schlaflicht", "zeitzone"):
                     werte[k] = str(v)
                     continue
                 try:
@@ -902,7 +1083,7 @@ class Messer(threading.Thread):
                 self.sensor = AHT20()
             temp, feuchte = self.sensor.lesen()
             temp += self.db.einstellungen()["temp_offset"]
-            ts = int(time.time())
+            ts = int(jetzt_ts())
             self.db.speichern(ts, round(temp, 2), round(feuchte, 2))
             self.db.flush_wenn_faellig()  # alle PUFFER_ZEIT Sekunden einmal schreiben
             self.aktuell = {"ts": ts, "temp": temp, "feuchte": feuchte}
@@ -1098,7 +1279,7 @@ def ntfy_regel_pruefen(regel, werte, zustand):
     wert = ntfy_wert_ermitteln(regel, werte)
     if wert is None:
         return False, None
-    jetzt = time.time()
+    jetzt = jetzt_ts()
     titel = TYPEN[typ]["titel"]
     ausgeloest, text = False, None
 
@@ -1194,7 +1375,7 @@ class Benachrichtiger(threading.Thread):
         if not wert:
             return
         einst = self.db.einstellungen()
-        jetzt = time.time()
+        jetzt = jetzt_ts()
         geaendert = False
         for roh in einst.get("ntfy_regeln", []):
             r = ntfy_regel_normalisieren(roh)
@@ -1291,7 +1472,7 @@ def lcd_trend():
     Vergleicht die mittleren 3 Messungen der letzten drei Stunde-Minuten mit
     der Mitte des Zeitraums (wie display.py). Ergebnis als ASCII-Pfeile.
     """
-    jetzt = int(time.time())
+    jetzt = int(jetzt_ts())
     zeilen = DB.zeilen(jetzt - 3600, jetzt)
     if len(zeilen) < 10:
         return "-", "-"
@@ -1413,7 +1594,7 @@ def lcd_werte_dict(e):
         lueften = "NICHT LUFTEN"
     else:
         lueften = "LUFTEN OPTIONAL"
-    jetzt = datetime.now()
+    jetzt = jetzt_datetime()
     return {
         "temp": f"{lcd_zahl(temp)} C {ptrend}" if temp is not None else "KEINE DATEN",
         "feuchte": f"{lcd_zahl(feuchte, 0)} %" if feuchte is not None else "KEINE DATEN",
@@ -1465,7 +1646,7 @@ def lcd_schlaf_aktiv(e=None, minute=None):
     if a is None or b is None:
         return False
     if minute is None:
-        j = datetime.now()
+        j = jetzt_datetime()
         minute = j.hour * 60 + j.minute
     return a <= minute < b if a < b else minute >= a or minute < b
 
@@ -1480,7 +1661,7 @@ def lcd_befehle(e=None):
         bl = 1 if str(e.get("lcd_schlaflicht")) == "an" else 0
     else:
         bl = 1 if backlight else 0
-    jetzt = datetime.now()
+    jetzt = jetzt_datetime()
     return {
         "iv": float(e.get("lcd_iv", 60) or 60) if str(e.get("lcd_wechsel")) == "auto" else 0.0,
         "bl": bl,
@@ -1553,7 +1734,7 @@ BENACHRICHTIGER = None
 def zeitraum(q):
     """Liest den Zeitraum aus der Anfrage: entweder von/bis (Unix-Sekunden)
     oder ein Bereich wie 1h, 24h, 7d, alles."""
-    jetzt = int(time.time())
+    jetzt = int(jetzt_ts())
     try:
         if "von" in q:
             von = int(float(q["von"]))
@@ -1704,7 +1885,7 @@ class Handler(BaseHTTPRequestHandler):
                 for ts, t, f in DB.zeilen(von, bis):
                     w.writerow(
                         [
-                            datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S"),
+                            zeit_formatieren(ts, "%Y-%m-%d %H:%M:%S"),
                             f"{t:.2f}".replace(".", ","),
                             f"{f:.2f}".replace(".", ","),
                             f"{absolute_feuchte(t, f):.2f}".replace(".", ","),
@@ -1730,7 +1911,7 @@ class Handler(BaseHTTPRequestHandler):
 
             if p == "/api/lueften":
                 von, bis = zeitraum(q)
-                jetzt = int(time.time())
+                jetzt = int(jetzt_ts())
                 konst = DB.einstellungen()
                 zeilen = DB.zeilen(von, bis)
                 ereignisse = lueft_analyse(zeilen, konst)
@@ -1772,6 +1953,9 @@ class Handler(BaseHTTPRequestHandler):
 
             if p == "/api/lcd/status":
                 return self._json(lcd_server_status())
+
+            if p == "/api/zeit":
+                return self._json(zeit_status())
 
             if p == "/api/einstellungen":
                 return self._json(DB.einstellungen())
@@ -1864,6 +2048,11 @@ class Handler(BaseHTTPRequestHandler):
                 })
             except Exception as e:
                 return self._json({"fehler": "Speichern fehlgeschlagen: " + str(e)}, 500)
+        if pfad == "/api/zeit/sync":
+            try:
+                return self._json(zeit_abgleichen())
+            except Exception as e:
+                return self._json({"fehler": "Zeitserver nicht erreichbar: " + str(e)}, 502)
         if pfad != "/api/einstellungen":
             return self._roh(b"Nicht gefunden", "text/plain; charset=utf-8", 404)
         try:
@@ -1880,6 +2069,7 @@ class Handler(BaseHTTPRequestHandler):
                 for k in ("lueft_min_abfall", "lueft_stabil_min", "lueft_min_dauer", "lueft_max_dauer")
             )
             ort = any(k in daten for k in ("ort_lat", "ort_lon", "ort_name"))
+            zeit = "zeitzone" in daten
             display = "display_seiten" in daten or "display_intervall" in daten
             lcd = any(k in daten for k in ("lcd_seiten", "lcd_wechsel", "lcd_iv",
                                            "lcd_backlight", "lcd_schlaf_an", "lcd_schlaf_aus",
@@ -2007,6 +2197,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"fehler": "Die Orts-Koordinaten sind ungültig (Breite -90 bis 90, Länge -180 bis 180)"}, 400)
                 if (lat == 0) != (lon == 0):
                     return self._json({"fehler": "Bitte Breitengrad und Längengrad gemeinsam setzen"}, 400)
+            if zeit:
+                wz = str(daten.get("zeitzone") or "").strip()
+                if not zeitzone_gueltig(wz):
+                    return self._json({"fehler": "Unbekannte Zeitzone"}, 400)
             ntfy = "ntfy_regeln" in daten
             if ntfy:
                 regeln = daten.get("ntfy_regeln", aktuell["ntfy_regeln"])
@@ -2055,6 +2249,8 @@ class Handler(BaseHTTPRequestHandler):
                 DB.setze_einstellung("ort_lat", lat)
                 DB.setze_einstellung("ort_lon", lon)
                 DB.setze_einstellung("ort_name", name)
+            if zeit:
+                DB.setze_einstellung("zeitzone", wz)
             if ntfy:
                 DB.setze_einstellung("ntfy_regeln", json.dumps(sauber, ensure_ascii=False))
             if display:
@@ -3277,6 +3473,17 @@ tr:last-child td{border-bottom:0}
     </div>
     <div class="grau" style="margin-top:6px">Bestimmt die Statistik "Tagsüber" und "Nacht" auf der Statistikseite.</div>
 
+    <h3>Uhrzeit &amp; Zeitzone</h3>
+    <div class="reihe">
+      <span class="grau">Zeitzone</span>
+      <select id="zeitzone"></select>
+    </div>
+    <div class="grau" style="margin-top:6px">Gilt für die Anzeige von Uhrzeit und Datum (Web, LCD, CSV). Die Uhr wird beim Start und alle 6 Stunden über einen Zeitserver (NTP) abgeglichen; die Systemuhr bleibt unverändert.</div>
+    <div class="reihe" style="margin-top:8px">
+      <button class="sekundaer" id="zeitSync">Jetzt mit Zeitserver abgleichen</button>
+      <span class="grau" id="zeitStatus">wird geprüft …</span>
+    </div>
+
     <h3>Lüften</h3>
     <div class="reihe">
       <span class="grau">Lüften ab</span><input id="luefSchwelle" type="number" min="10" max="95" step="1"><span class="grau">% Luftfeuchte</span>
@@ -3446,6 +3653,7 @@ function absTage(tage) {
 }
 let einst = {intervall: 60, temp_offset: 0, tag_start: 7, nacht_start: 22, lueften_schwelle: 65, lueften_ziel: 50,
              lueft_min_abfall: 0.8, lueft_stabil_min: 5, lueft_min_dauer: 5, lueft_max_dauer: 45,
+             zeitzone: "Europe/Berlin",
              ntfy_regeln: [], display_intervall: 5,
              display_seiten: ["werte", "empfehlung", "system", "trends"]};
 const NTFY_KATEGORIEN = [
@@ -3515,12 +3723,14 @@ async function api(pfad, opts) {
 }
 const fmt = (v, d = 1) => v == null || isNaN(v) ? "–" : v.toFixed(d).replace(".", ",");
 const pad2 = n => String(n).padStart(2, "0");
-const datum = ts => new Date(ts * 1000).toLocaleDateString("de-DE", {day: "2-digit", month: "2-digit"});
-const uhr = ts => new Date(ts * 1000).toLocaleTimeString("de-DE", {hour: "2-digit", minute: "2-digit"});
-const zeit = ts => new Date(ts * 1000).toLocaleString("de-DE", {day: "2-digit", month: "2-digit", year: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit"});
+// Zeitzone aus den Einstellungen für alle Uhrzeit-/Datumsanzeigen
+const tzOpt = () => (einst && einst.zeitzone) ? {timeZone: einst.zeitzone} : {};
+const datum = ts => new Date(ts * 1000).toLocaleDateString("de-DE", Object.assign({day: "2-digit", month: "2-digit"}, tzOpt()));
+const uhr = ts => new Date(ts * 1000).toLocaleTimeString("de-DE", Object.assign({hour: "2-digit", minute: "2-digit"}, tzOpt()));
+const zeit = ts => new Date(ts * 1000).toLocaleString("de-DE", Object.assign({day: "2-digit", month: "2-digit", year: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit"}, tzOpt()));
 const zk = (ts, mitDatum) => mitDatum ? datum(ts) + " " + uhr(ts) : uhr(ts);
 const achsenZeit = (ts, spanne) => new Date(ts * 1000).toLocaleString("de-DE",
-  spanne <= 86400 ? {hour: "2-digit", minute: "2-digit"} : {day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"});
+  Object.assign(spanne <= 86400 ? {hour: "2-digit", minute: "2-digit"} : {day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"}, tzOpt()));
 function intervallText(s) {
   if (s % 3600 === 0) return s / 3600 + " Std";
   if (s % 60 === 0) return s / 60 + " Min";
@@ -4699,6 +4909,39 @@ async function ladeLueften() {
 // ---------- Einstellungen
 const stunden = [...Array(24).keys()].map(h => `<option value="${h}">${pad2(h)}:00 Uhr</option>`).join("");
 $("#tagStart").innerHTML = stunden; $("#nachtStart").innerHTML = stunden;
+const ZEITZONEN = ["Europe/Berlin", "Europe/Vienna", "Europe/Zurich", "Europe/London", "Europe/Dublin",
+  "Europe/Paris", "Europe/Amsterdam", "Europe/Brussels", "Europe/Copenhagen", "Europe/Oslo",
+  "Europe/Stockholm", "Europe/Helsinki", "Europe/Madrid", "Europe/Rome", "Europe/Lisbon",
+  "Europe/Prague", "Europe/Warsaw", "Europe/Budapest", "Europe/Athens", "Europe/Bucharest",
+  "Europe/Kyiv", "Europe/Istanbul", "Europe/Moscow", "UTC", "America/New_York", "America/Chicago",
+  "America/Denver", "America/Los_Angeles", "America/Toronto", "America/Mexico_City", "America/Sao_Paulo",
+  "Asia/Dubai", "Asia/Kolkata", "Asia/Bangkok", "Asia/Singapore", "Asia/Hong_Kong", "Asia/Shanghai",
+  "Asia/Tokyo", "Asia/Seoul", "Australia/Perth", "Australia/Sydney", "Pacific/Auckland",
+  "Africa/Cairo", "Africa/Johannesburg", "Africa/Lagos"];
+$("#zeitzone").innerHTML = ZEITZONEN.map(z => `<option value="${z}">${z}</option>`).join("");
+function zeitzoneSetzen(name) {
+  const sel = $("#zeitzone");
+  if (name && ![...sel.options].some(o => o.value === name))
+    sel.insertAdjacentHTML("beforeend", `<option value="${name}">${name}</option>`);
+  sel.value = name || "Europe/Berlin";
+}
+async function ladeZeitStatus() {
+  try {
+    const z = await api("/api/zeit");
+    setze($("#zeitStatus"), z.synchronisiert
+      ? `Abgeglichen mit ${z.quelle} · ${z.lokal} (${z.zeitzone}) · Differenz zur Systemuhr ${z.offset >= 0 ? "+" : ""}${fmt(z.offset, 1)} s`
+      : `Noch kein Abgleich${z.fehler ? ": " + z.fehler : ""}`);
+  } catch (e) { setze($("#zeitStatus"), "Fehler: " + e.message); }
+}
+$("#zeitSync").onclick = async () => {
+  setze($("#zeitStatus"), "Frage Zeitserver …");
+  try {
+    const z = await api("/api/zeit/sync", {method: "POST"});
+    setze($("#zeitStatus"), z.synchronisiert
+      ? `Abgeglichen mit ${z.quelle} · ${z.lokal} (${z.zeitzone}) · Differenz zur Systemuhr ${z.offset >= 0 ? "+" : ""}${fmt(z.offset, 1)} s`
+      : `Kein Zeitserver erreichbar${z.fehler ? ": " + z.fehler : ""}`);
+  } catch (e) { setze($("#zeitStatus"), "Fehler: " + e.message); }
+};
 async function ladeEinstellungen() {
   try {
     einst = await api("/api/einstellungen");
@@ -4708,6 +4951,8 @@ async function ladeEinstellungen() {
     $("#offset").value = einst.temp_offset;
     $("#tagStart").value = einst.tag_start;
     $("#nachtStart").value = einst.nacht_start;
+    zeitzoneSetzen(einst.zeitzone);
+    ladeZeitStatus();
     $("#luefSchwelle").value = einst.lueften_schwelle ?? 65;
     $("#luefZiel").value = einst.lueften_ziel ?? 50;
     $("#lueftAbfall").value = einst.lueft_min_abfall ?? 0.8;
@@ -5425,7 +5670,8 @@ $("#speichern").onclick = async () => {
     einst = await api("/api/einstellungen", {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({intervall, temp_offset: offset, tag_start: +$("#tagStart").value,
-        nacht_start: +$("#nachtStart").value, lueften_schwelle: schwelle, lueften_ziel: ziel,
+        nacht_start: +$("#nachtStart").value, zeitzone: $("#zeitzone").value,
+        lueften_schwelle: schwelle, lueften_ziel: ziel,
         lueft_min_abfall: lAbfall, lueft_stabil_min: lStabil, lueft_min_dauer: lMin, lueft_max_dauer: lMax})
     });
     setze($("#meldung"), "Gespeichert.");
@@ -5838,6 +6084,12 @@ def main():
     if env_erstelle():
         print(f"[Umgebung] {ENV_PFAD} angelegt.")
     DB = Datenbank(DB_PFAD)
+    st = zeit_abgleichen()
+    if st.get("synchronisiert"):
+        print(f"[Zeit] Abgeglichen mit {st['quelle']} (Abweichung {st['offset']:+.2f} s), Zeitzone {st['zeitzone']}")
+    else:
+        print(f"[Zeit] Kein Zeitserver erreichbar ({st.get('fehler')}) – nutze Systemuhr.")
+    threading.Thread(target=zeit_thread, daemon=True).start()
     sensor_pruefung()
     MESSER = Messer(DB)
     MESSER.start()
