@@ -56,9 +56,12 @@ OLED 128×64 ◄── display.py (fragt die lokale API)
 - optional: Arduino Uno + 16×2-LCD mit I2C-Backpack + Taster, per USB angeschlossen
 - Netzwerkzugang ins LAN und (für Wetter/ntfy) Internet
 
-## Aufsetzen
+## Installation
 
-Schnellweg auf dem Raspberry Pi:
+Automatisch auf Linux (getestet auf Fedora und Ubuntu) auf einem Rasberry Pi 4B
+Anforderungen: 
+- 2-6% von der CPU Leistung
+- 90 MB RAM
 
 ```bash
 chmod +x install.sh uninstall.sh update.sh
