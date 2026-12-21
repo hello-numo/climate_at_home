@@ -2,7 +2,7 @@
 
 Diese Anleitung beschreibt, wie man die App auf einem Raspberry Pi aufsetzt. `programm.py` braucht nur die Python-Standardbibliothek. `display.py` braucht zusätzlich Pillow.
 
-## 0. Schnellweg: Installationsskript
+## 0. Einfach: Installationsskript
 
 ```bash
 chmod +x install.sh uninstall.sh update.sh
@@ -87,7 +87,7 @@ Wichtig: Die Rechte hängen an der Gerätedatei `/dev/i2c-1`, nicht am Sensor se
 
 ## 1. Vorbereiten
 
-Auf dem Raspberry Pi (Raspberry Pi OS):
+Auf dem Raspberry Pi (hier Ubuntu):
 
 ```bash
 sudo apt update
